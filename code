@@ -1,0 +1,202 @@
+UrlFetchApp.fetch("https://google.com"); 
+ function listCourses() {
+   // クラス一覧を取得
+  const response = Classroom.Courses.list({
+    courseStates: 'ACTIVE'
+  });
+  let courses = response.courses;
+  // console.log(courses);
+
+  //除外するクラスのリスト
+  const excludelist = ["理学なんでも", "解析学Ａ", "力学演習Ⅰ","3Dプリンタ", "ボランティア", "体と健康", "自然科学総合実験"];
+
+  if (!courses || courses.length === 0) {
+    console.log("クラスが見つかりませんでした。");
+    return;
+  }
+
+  courses = courses.filter((course) => !containsKeywords(course.name, excludelist));
+  // courses.forEach(course => {console.log(course.name)});
+  return courses;
+ }
+  
+function include(value, list) {
+  //listの中にvalueが含まれているか判定
+  if (!value) return false;
+  const lowerValue = value.toLowerCase(); 
+  
+  return list.some(word => {
+    const lowerWord = word.toLowerCase(); 
+    return lowerValue.includes(lowerWord);
+  });
+}
+
+
+
+
+
+function set_calendar(type, eventdate, classname){
+  const calendar = CalendarApp.getDefaultCalendar();
+  const title = classname + type;
+  const date = new Date(eventdate);
+  calendar.createAllDayEvent(title, date);
+}
+
+function getAnnouncements(course) {
+  //courseのすべてのannouncementsを取得 
+  const id = course.id;
+  const response = Classroom.Courses.Announcements.list(id);
+  const announcements = response.announcements;
+
+  // if (announcements && announcements.length > 0) {
+    
+  //   for(var i = 0; i < announcements.length; i++)
+  //   {console.log(i+1 + "番目に新しい投稿\n" + "投稿日時: " + announcements[i].creationTime + "投稿" + announcements[i].text);
+  //     }
+  // }
+  return announcements;
+}
+
+function getcoursework(course){
+  //課題を取得
+  const courseId = course.id;
+  coursework = Classroom.Courses.CourseWork.list(courseId).courseWork;
+  return coursework;
+}
+
+
+function test (){
+  const Courses = listCourses();
+  Courses.forEach(course => {
+    console.log(course.name);
+    if(course && getcoursework(course)){
+      getcoursework(course).forEach(coursework => {
+        if(coursework.description){
+        console.log(coursework.description);
+        }
+        });
+    }
+    });
+};
+
+
+
+function callGemini(announcement) {
+  //投稿の内容をgeminiに見せて重要情報があったらjson形式にさせる
+  const apiKey = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
+  
+  const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent?key=${apiKey}`;
+
+  const text = announcement.text;
+  const announceTime = announcement.creationTime;
+  const prompt = `
+【重要】この掲示がされた日付（基準日）は ${announceTime} です。
+この日付を基準にして、以下の大学の掲示内容から授業形態が「休講」か「オンライン授業」か「オンデマンド授業」か「中間テスト」か「期末テスト」かとその日付を特定してください。
+
+【ルール】
+- 年が明記されていない場合は、基準日から判断して、直近の未来の日付（または本日）として推測してください。
+- 曜日のみが特定されている掲示の場合は、直近の未来のその曜日の日付として推測してください。
+- 例えば12月に「1月の休講」を知らせている場合は、翌年として処理してください。
+- 授業形態の情報が含まれない場合や不確定な場合は、空のリスト [] を返してください。
+- 該当する情報が複数ある場合は、全てリストアップしてください。
+
+結果は必ず以下のJSON配列形式（リスト）のみで返してください。
+[
+  {"type":"休講/オンライン/オンデマンド/中間テスト/期末テスト", "date": "YYYY-MM-DD"}
+]
+
+掲示内容：
+${text}
+  `;
+
+  const payload = {
+    "contents": [{ "parts": [{ "text": prompt }] }],
+    // JSONモードを強制
+    "generationConfig": { "responseMimeType": "application/json" }
+  };
+
+  const options = {
+    "method": "post",
+    "contentType": "application/json",
+    "payload": JSON.stringify(payload)
+  };
+
+  try {
+    const response = UrlFetchApp.fetch(apiUrl, options);
+    const json = JSON.parse(response.getContentText());
+    let output = json.candidates[0].content.parts[0].text;
+  
+    output = output.replace(/```json/g, "").replace(/```/g, "").trim();
+    
+    return JSON.parse(output); 
+  } catch (e) {
+    Logger.log('AI分析エラー: ' + e.toString());
+    return [];
+  }
+};
+
+function setlatestID(course){
+  //courseの最新の投稿のIDを取得
+  const announcements = getAnnouncements(course);
+  console.log(announcements[0].text);
+  const scriptProperties = PropertiesService.getScriptProperties();
+  scriptProperties.setProperty(course.name + 'LAST_ANNOUNCEMENT_ID', announcements[0].id);
+};
+
+function containsKeywords(text, keywordslist) {
+  //textの中にkeywoedslistのうちのいずれかの単語が含まれているか判定
+  if (!text) return false;
+  const lowerText = text.toLowerCase();
+  return keywordslist.some(keyword => {
+    if (keyword instanceof RegExp) {
+      return keyword.test(text);
+    } else {
+      return lowerText.includes(keyword.toLowerCase());
+    }
+  });
+}
+
+
+function main(){
+  const courses = listCourses();
+  const scriptProperties = PropertiesService.getScriptProperties();
+  //このキーワードを含む投稿をgeminiに投げる
+  const keywordslist = [/休講/, /休み/, /オンデマンド/, /オンライン/, /試験/, /補講/, /動画/,
+  /\bdemand\b/i, /\bvideo\b/i, /\bcancel\b/i, /\bonline\b/i, /\bremote\b/i, /\bexam\b/i, /\btest\b/i
+  ];
+
+
+  courses.forEach((course) => {
+    let lastId = scriptProperties.getProperty(course.name + 'LAST_ANNOUNCEMENT_ID');
+    if (lastId == null){
+      lastId = 0;
+    }
+    const announcements = getAnnouncements(course);
+    const coursework = getcoursework(course);
+    let i = 0;
+    if(announcements != null){
+    while(i < announcements.length && announcements[i].id != lastId){
+       if (containsKeywords(announcements[i].text, keywordslist)) {
+       console.log(course.name + " の重要な投稿を検知:\n" + announcements[i].text);
+       const infolist = callGemini(announcements[i]);
+        if (infolist && infolist.length > 0) {
+            infolist.forEach(info => {
+            info.classname = course.name;
+            console.log("解析結果:", info);
+            const classname = info.classname;
+            const eventdate = info.date;
+            const type = info.type;
+            set_calendar(type, eventdate, classname);
+            console.log(eventdate + "に" + classname + type + "を追加");
+            });
+
+        };
+       }
+       i++;
+    }
+    console.log(course.name + "の重要な投稿はこれ以上ありません");
+    scriptProperties.setProperty(course.name + 'LAST_ANNOUNCEMENT_ID', announcements[0].id);
+    }
+    
+  });
+}
